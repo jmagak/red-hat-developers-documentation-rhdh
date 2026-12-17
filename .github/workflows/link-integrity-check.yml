@@ -1,0 +1,95 @@
+name: Link integrity check
+
+# RHDHBUGS-4210: reproducible link-integrity check for the published RHDH
+# documentation sets. Crawls the live docs.redhat.com pages with a real
+# browser engine and reports broken, dead-layout, and wrong-version links.
+#
+# NOTE: docs.redhat.com denies crawls (HTTP 403) from non-allowlisted
+# networks, including standard GitHub-hosted runners. The job therefore
+# starts on ubuntu-latest with manual dispatch; point `runs-on` at a
+# self-hosted runner inside an allowlisted network to run it against the
+# live site. The script fails fast (exit 2) with a clear message when the
+# edge blocks the crawl, so a blocked run is distinguishable from a clean
+# one. See build/scripts/link-integrity/README.md for the source-side
+# alternative that runs against the AEM DITA before publish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: "Product slug"
+        default: "red_hat_developer_hub"
+      version:
+        description: "Doc set version to check"
+        default: "2.1"
+      other_versions:
+        description: "Other published versions (comma-separated)"
+        default: "1.10"
+      max_pages:
+        description: "Max pages to crawl (0 = unlimited)"
+        default: "0"
+  schedule:
+    # Weekly, offset from the plugin-tables job (04:00 UTC Monday).
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  link-integrity:
+    # To check the live site, use a self-hosted runner on an allowlisted
+    # network; cloud runners are edge-blocked and will exit with code 2.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          pip install playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run link-integrity check
+        run: |
+          python3 build/scripts/link-integrity/link_check.py \
+            --product "${{ inputs.product || 'red_hat_developer_hub' }}" \
+            --version "${{ inputs.version || '2.1' }}" \
+            --other-versions "${{ inputs.other_versions || '1.10' }}" \
+            ${{ (inputs.max_pages || '0') != '0' && format('--max-pages {0}', inputs.max_pages) || '' }} \
+            --report link-integrity-report.md
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: link-integrity-report
+          path: link-integrity-report.md
+          if-no-files-found: warn
+
+      - name: File issue on defects
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Link-integrity defects found in ${{ inputs.product || 'red_hat_developer_hub' }} ${{ inputs.version || '2.1' }} docs"
+          EXISTING=$(gh issue list --state open --search "$TITLE" --json number --jq '.[0].number')
+          BODY=$(cat <<EOF
+          The scheduled link-integrity check found defects in the published documentation set.
+
+          Full report: attached artifact of [workflow run]($RUN_URL).
+
+          Defect classes and the fix playbook are described in \`build/scripts/link-integrity/README.md\`.
+          EOF
+          )
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "Re-detected by a new run: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
